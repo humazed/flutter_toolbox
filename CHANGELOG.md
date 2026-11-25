@@ -1,3 +1,8 @@
+## 13.1.0
+
+* `ConnectionStatus` is public: `ConnectionStatus.instance.checkConnection()` asks whether the internet answers now, and `connectionChange` follows the answer. `ConnectionStatusBar` uses it as before.
+* The check is one request to Google's public DNS service on every platform, with a value of its own each time, so a browser can no longer answer it from its cache while offline.
+
 ## 13.0.0
 
 * Make `push` and `materialRoute` generic to support typed route results (e.g. `push<bool>(context, widget)`).

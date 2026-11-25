@@ -1,8 +1,6 @@
 import 'dart:async';
-import 'dart:io';
 
 import 'package:connectivity_plus/connectivity_plus.dart';
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter_toolbox/generated/l10n.dart';
@@ -67,10 +65,9 @@ class _ConnectionStatusBarState extends State<ConnectionStatusBar>
 
   @override
   void initState() {
-    _ConnectionStatusSingleton connectionStatus =
-        _ConnectionStatusSingleton.getInstance();
-    connectionStatus.initialize(
-      enablePeriodicCheck: widget.periodicCheck,
+    final connectionStatus = ConnectionStatus.instance;
+    connectionStatus.start(
+      periodicCheck: widget.periodicCheck,
       periodicCheckInterval: widget.periodicCheckInterval,
     );
     _connectionChangeStream =
@@ -121,148 +118,77 @@ class _ConnectionStatusBarState extends State<ConnectionStatusBar>
   }
 }
 
-class _ConnectionStatusSingleton with WidgetsBindingObserver {
-  static final _ConnectionStatusSingleton _singleton =
-      _ConnectionStatusSingleton._internal();
+/// Whether the device can reach the internet, one answer for the whole app:
+/// [ConnectionStatusBar] shows it, and any code can ask for a fresh answer
+/// with [checkConnection] or follow [connectionChange].
+class ConnectionStatus with WidgetsBindingObserver {
+  ConnectionStatus._();
 
-  _ConnectionStatusSingleton._internal();
+  static final instance = ConnectionStatus._();
 
-  static _ConnectionStatusSingleton getInstance() => _singleton;
-
+  final _changes = StreamController<bool>.broadcast();
   bool _hasConnection = true;
   bool _isAppInForeground = true;
-  Timer? _periodicTimer;
+  bool _started = false;
 
-  StreamController<bool> connectionChangeController =
-      StreamController.broadcast();
+  /// The answer of the last check.
+  bool get hasConnection => _hasConnection;
 
-  final Connectivity _connectivity = Connectivity();
+  /// Every change of [hasConnection].
+  Stream<bool> get connectionChange => _changes.stream;
 
-  void initialize({
-    required bool enablePeriodicCheck,
-    required Duration periodicCheckInterval,
+  /// Keeps [hasConnection] up to date: a check now, on every network change,
+  /// when the app comes back to the foreground and, with [periodicCheck],
+  /// every [periodicCheckInterval] while it is in the foreground. Later calls
+  /// do nothing.
+  void start({
+    bool periodicCheck = true,
+    Duration periodicCheckInterval = const Duration(seconds: 10),
   }) {
+    if (_started) return;
+    _started = true;
     WidgetsBinding.instance.addObserver(this);
-
-    _connectivity.onConnectivityChanged.listen(_connectionChange);
+    Connectivity().onConnectivityChanged.listen((_) => checkConnection());
     checkConnection();
-
-    if (enablePeriodicCheck) {
-      _periodicTimer = Timer.periodic(
-        periodicCheckInterval,
-        (_) => checkConnection(),
-      );
+    if (periodicCheck) {
+      Timer.periodic(periodicCheckInterval, (_) {
+        if (_isAppInForeground) checkConnection();
+      });
     }
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    super.didChangeAppLifecycleState(state);
-
-    switch (state) {
-      case AppLifecycleState.resumed:
-        _isAppInForeground = true;
-        // Immediately check connection when app resumes from background
-        checkConnection();
-        break;
-      case AppLifecycleState.paused:
-      case AppLifecycleState.inactive:
-      case AppLifecycleState.detached:
-        _isAppInForeground = false;
-        break;
-      case AppLifecycleState.hidden:
-        _isAppInForeground = false;
-        break;
-    }
+    _isAppInForeground = state == AppLifecycleState.resumed;
+    if (_isAppInForeground) checkConnection();
   }
 
-  Stream<bool> get connectionChange => connectionChangeController.stream;
-
-  void dispose() {
-    WidgetsBinding.instance.removeObserver(this);
-    connectionChangeController.close();
-    _periodicTimer?.cancel();
-  }
-
-  void _connectionChange(List result) {
-    checkConnection();
-  }
-
+  /// Asks the internet now, with one small request to Google's public DNS
+  /// service; it allows any origin, so the web can ask too. Its answers may
+  /// be cached for 5 minutes, and a cached answer would say yes while
+  /// offline, so every check sends a value of its own (`random_padding`,
+  /// which the service ignores). No answer within 5 seconds is a no.
   Future<bool> checkConnection() async {
-    // Skip network checks when app is in background.
-    if (!_isAppInForeground) {
-      return _hasConnection;
-    }
-
-    bool previousConnection = _hasConnection;
-
+    final client = http.Client();
+    bool answer;
     try {
-      if (kIsWeb) {
-        // For web platform, use real HTTP requests to CORS-enabled endpoints
-        _hasConnection = await _performRealNetworkCheck();
-      } else {
-        // For mobile platforms, use InternetAddress lookup
-        final result = await InternetAddress.lookup('google.com');
-        _hasConnection = result.isNotEmpty && result[0].rawAddress.isNotEmpty;
-      }
-    } catch (e) {
-      _hasConnection = false;
+      final response = await client
+          .get(Uri.https('dns.google', '/resolve', {
+            'name': 'google.com',
+            'random_padding': '${DateTime.now().microsecondsSinceEpoch}',
+          }))
+          .timeout(const Duration(seconds: 5));
+      answer = response.statusCode == 200;
+    } catch (_) {
+      answer = false;
+    } finally {
+      // Also ends a request still waiting after the timeout.
+      client.close();
     }
-
-    if (previousConnection != _hasConnection) {
-      connectionChangeController.add(_hasConnection);
+    if (answer != _hasConnection) {
+      _hasConnection = answer;
+      _changes.add(answer);
     }
-
-    return _hasConnection;
-  }
-
-  /// Performs a real network connectivity check using CORS-enabled endpoints
-  /// This provides actual internet connectivity verification, not just network interface status
-  Future<bool> _performRealNetworkCheck() async {
-    // First, check basic network connectivity - no point in HTTP requests without network
-    try {
-      final connectivityResult = await _connectivity.checkConnectivity();
-      if (connectivityResult.contains(ConnectivityResult.none)) {
-        return false; // No network interface available
-      }
-    } catch (e) {
-      return false; // Connectivity check failed
-    }
-
-    // Now that we have network connectivity, test actual internet access
-    final List<String> testEndpoints = [
-      // Google DNS over HTTPS - supports CORS with "access-control-allow-origin: *"
-      'https://dns.google/resolve?name=google.com&type=A',
-
-      // JSONPlaceholder - popular CORS-enabled testing API
-      'https://jsonplaceholder.typicode.com/posts/1',
-
-      // httpbin.org - CORS-enabled HTTP testing service
-      'https://httpbin.org/status/200',
-    ];
-
-    for (final endpoint in testEndpoints) {
-      try {
-        final response = await http.get(
-          Uri.parse(endpoint),
-          headers: {
-            'Accept': 'application/json',
-            'User-Agent': 'Flutter-Web-App',
-          },
-        ).timeout(const Duration(seconds: 8));
-
-        // Check for successful response
-        if (response.statusCode >= 200 && response.statusCode < 300) {
-          return true;
-        }
-      } catch (e) {
-        // Continue to next endpoint on error
-        continue;
-      }
-    }
-
-    // All HTTP requests failed - we have network but no internet access
-    // (e.g., connected to WiFi but no internet, captive portal, etc.)
-    return false;
+    return answer;
   }
 }
